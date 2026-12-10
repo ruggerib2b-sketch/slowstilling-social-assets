@@ -6,6 +6,7 @@ Nessuna AI: solo codice. Endpoint:
   GET  /jobs/<id>     stato, capitoli e link ai file
   GET  /download/<id>/<video|srt|capitoli>
   POST /graphic       crea una grafica con un dato (PNG) da usare come immagine di una scena
+  POST /miniatura     miniatura YouTube 1280x720 (JPEG); GET /miniature/<nome>.jpg per rivederla
 
 Novita' (tutte opzionali: senza i nuovi campi il comportamento e' quello di prima):
   jingle_file / jingle_url / jingle_base64   il jingle: file fisso in <dati>/assets, indirizzo web o base64
@@ -540,6 +541,202 @@ def grafica():
     out = d / f"{uuid.uuid4().hex[:12]}.png"
     img.save(out)
     return send_file(out, mimetype="image/png")
+
+
+# ---------- miniature YouTube (1280x720) ----------
+MINI_W, MINI_H = 1280, 720
+
+
+def _mf(path, px, peso=None):
+    f = ImageFont.truetype(str(path), int(px))
+    if peso:
+        try:
+            f.set_variation_by_axes([peso])
+        except Exception:
+            pass
+    return f
+
+
+def _mini_parti(riga):
+    """'Cos'e' il *Cognac*' -> [(testo, in_oro)]"""
+    return [(p, i % 2 == 1) for i, p in enumerate(riga.split("*")) if p]
+
+
+def _mini_a_capo(dr, testo, font, larg):
+    righe, riga = [], ""
+    for parola in testo.split():
+        prova = (riga + " " + parola).strip()
+        if dr.textlength(prova.replace("*", ""), font=font) <= larg or not riga:
+            riga = prova
+        else:
+            righe.append(riga)
+            riga = parola
+    righe.append(riga)
+    fix, aperto = [], False
+    for r in righe:
+        r2 = ("*" if aperto else "") + r
+        if r.count("*") % 2 == 1:
+            aperto = not aperto
+        if aperto:
+            r2 += "*"
+        fix.append(r2)
+    return fix
+
+
+def _mini_foto(foto, w, h, quota=0.66):
+    """Foto a destra che sfuma nel nero verso il testo, con vignetta sopra e sotto."""
+    base = Image.new("RGB", (w, h), SFONDO)
+    if foto is None:
+        return base
+    fw = int(w * quota)
+    src = foto.convert("RGB")
+    r = max(fw / src.width, h / src.height)
+    src = src.resize((int(src.width * r) + 1, int(src.height * r) + 1), Image.LANCZOS)
+    x0, y0 = (src.width - fw) // 2, (src.height - h) // 2
+    src = src.crop((x0, y0, x0 + fw, y0 + h))
+    from PIL import ImageEnhance
+    src = ImageEnhance.Brightness(src).enhance(0.92)
+    src = ImageEnhance.Contrast(src).enhance(1.06)
+    m = Image.new("L", (fw, h), 255)
+    md = ImageDraw.Draw(m)
+    sf = int(fw * 0.55)
+    for x in range(sf):
+        md.line([(x, 0), (x, h)], fill=int(255 * ((x / sf) ** 1.6)))
+    base.paste(src, (w - fw, 0), m)
+    v = Image.new("L", (w, h), 0)
+    vd = ImageDraw.Draw(v)
+    fascia = int(h * 0.25)
+    for y in range(fascia):
+        a = int(120 * (1 - y / fascia) ** 2)
+        vd.line([(0, h - 1 - y), (w, h - 1 - y)], fill=a)
+        vd.line([(0, y), (w, y)], fill=int(a * 0.6))
+    base.paste(Image.new("RGB", (w, h), SFONDO), (0, 0), v)
+    return base
+
+
+def disegna_miniatura(d, logo=None, foto=None, w=MINI_W, h=MINI_H):
+    """d: serie, numero ('3/6'), gancio (parole tra *asterischi* in oro), anticipa (lista o testo con ' · ').
+    Con foto: foto a destra sfumata. Senza foto: grande calice del logo a destra."""
+    d = dict(d)
+    for k in ("gancio", "anticipa"):
+        if isinstance(d.get(k), str):
+            d[k] = d[k].replace("'", "\u2019")
+        elif isinstance(d.get(k), list):
+            d[k] = [str(x).replace("'", "\u2019") for x in d[k]]
+    img = _mini_foto(foto, w, h)
+    dr = ImageDraw.Draw(img)
+    m = int(w * 0.055)
+    ins = int(h * 0.028)
+    dr.rectangle([ins, ins, w - 1 - ins, h - 1 - ins], outline=ORO_SCURO, width=2)
+    if foto is None and logo is not None:
+        lh = int(h * 0.56)
+        lw = int(logo.width * lh / logo.height)
+        lg = logo.resize((lw, lh), Image.LANCZOS)
+        img.paste(lg, (int(w * 0.80 - lw / 2), int(h * 0.53 - lh / 2)), lg)
+    # in alto: (calice piccolo se c'e' la foto) + SLOW STILLING
+    y = int(h * 0.085)
+    x = m
+    if logo is not None and foto is not None:
+        lh = int(h * 0.075)
+        lw = int(logo.width * lh / logo.height)
+        lg = logo.resize((lw, lh), Image.LANCZOS)
+        img.paste(lg, (x, y - int(lh * 0.18)), lg)
+        x += lw + int(w * 0.012)
+    _testo_spaziato(dr, x, y, "SLOW STILLING", _mf(FONT_BOLD, h * 0.034), ORO, h * 0.008)
+
+    larg = w * (0.50 if foto is not None else 0.58)
+    serie = " · ".join(p for p in [str(d.get("serie", "")).upper(), str(d.get("numero", ""))] if p)
+    f_s = _mf(FONT_BOLD, h * 0.040)
+    px = h * float(d.get("corpo") or 0.135)
+    while True:
+        f_g = _mf(FONT_BOLD, px)
+        righe = _mini_a_capo(dr, str(d.get("gancio", "")), f_g, larg)
+        if len(righe) <= 3 or px < h * 0.07:
+            break
+        px *= 0.93
+    interl = px * 1.08
+    ant = d.get("anticipa") or []
+    if isinstance(ant, str):
+        ant = [a.strip() for a in ant.split("·") if a.strip()]
+    f_a = _mf(FONT_REG, h * 0.058, 600)
+    sep = "  ·  "
+    righe_a, cur = [], ""
+    for voce in ant:
+        prova = (cur + sep + voce) if cur else voce
+        if dr.textlength(prova, font=f_a) <= larg or not cur:
+            cur = prova
+        else:
+            righe_a.append(cur)
+            cur = voce
+    if cur:
+        righe_a.append(cur)
+    blocco = (h * 0.075 if serie else 0) + interl * len(righe) + (h * 0.075 + len(righe_a) * h * 0.07 if righe_a else 0)
+    y = max(h * 0.19, (h - blocco) / 2 + h * 0.04)
+    if serie:
+        _testo_spaziato(dr, m, y, serie, f_s, ORO, h * 0.007)
+        y += h * 0.075
+    for r in righe:
+        x = m
+        for testo, oro in _mini_parti(r):
+            dr.text((x, y), testo, font=f_g, fill=ORO if oro else CREMA)
+            x += dr.textlength(testo, font=f_g)
+        y += interl
+    if righe_a:
+        y += h * 0.045
+        dr.rectangle([m, y, m + w * 0.06, y + 3], fill=ORO)
+        y += h * 0.03
+        for r in righe_a:
+            x = m
+            for k, voce in enumerate(r.split(sep)):
+                if k:
+                    dr.text((x, y), sep, font=f_a, fill=ORO)
+                    x += dr.textlength(sep, font=f_a)
+                dr.text((x, y), voce, font=f_a, fill=CREMA)
+                x += dr.textlength(voce, font=f_a)
+            y += h * 0.07
+    return img
+
+
+@app.post("/miniatura")
+def miniatura():
+    """Miniatura YouTube 1280x720 JPEG. JSON: serie, numero, gancio, anticipa, image_url|image_base64 (facoltativi),
+    logo_file (default logo.png), nome (salva anche in <dati>/miniature/<nome>.jpg, visibile da /miniature/<nome>.jpg)."""
+    richiedi_chiave()
+    d = request.get_json(force=True)
+    cartella = DATA / "miniature"
+    cartella.mkdir(parents=True, exist_ok=True)
+    foto = None
+    tmp = cartella / f"_foto_{uuid.uuid4().hex[:8]}"
+    try:
+        if d.get("image_base64"):
+            tmp.write_bytes(base64.b64decode(d["image_base64"]))
+            foto = Image.open(tmp)
+        elif d.get("image_url"):
+            scarica(d["image_url"], tmp)
+            foto = Image.open(tmp)
+        try:
+            logo = Image.open(asset(d.get("logo_file") or "logo.png")).convert("RGBA")
+        except Exception:
+            logo = None
+        img = disegna_miniatura(d, logo, foto)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    nome = re.sub(r"[^A-Za-z0-9_-]", "", str(d.get("nome") or uuid.uuid4().hex[:12]))[:60]
+    out = cartella / f"{nome}.jpg"
+    img.save(out, "JPEG", quality=90, optimize=True)
+    return send_file(out, mimetype="image/jpeg")
+
+
+@app.get("/miniature/<nome>.jpg")
+def vedi_miniatura(nome):
+    """Anteprima pubblica di una miniatura gia' creata (solo lettura)."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", nome):
+        abort(404)
+    f = DATA / "miniature" / f"{nome}.jpg"
+    if not f.exists():
+        abort(404)
+    return send_file(f, mimetype="image/jpeg")
 
 
 @app.post("/admin/aggiorna")
